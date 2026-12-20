@@ -639,7 +639,7 @@ fn is_batch_collection_boundary(completion: &Completion) -> bool {
 }
 
 type Work = FuturesUnordered<BoxFuture<'static, Completion>>;
-const MAX_CONCURRENT_TOOL_WORK: usize = 8;
+pub(super) const MAX_CONCURRENT_TOOL_WORK: usize = 8;
 
 fn tool_work_available(live: &Live) -> bool {
     live.work
@@ -992,7 +992,8 @@ impl Engine {
                 if view.waiting_for_authority() {
                     Action::Idle
                 } else if work.is_empty()
-                    && let Some(observation) = reconcile::recovery_action(&view, &live)
+                    && let Some(observation) =
+                        reconcile::recovery_action(&view, &live, tool_work_available(&live))
                 {
                     observation
                 } else {
@@ -1008,25 +1009,15 @@ impl Engine {
                     }
                 }
             } else {
-                reconcile::next(
+                reconcile::next_with_tool_capacity(
                     &view,
                     &live,
                     now,
                     model_level.as_ref().map(|(_, _, level)| level),
                     complete_at_budget,
+                    tool_work_available(&live),
                 )
             };
-            let starts_tool_work = match &action {
-                Action::Decide(_) => true,
-                Action::Lookup(key) => view
-                    .tools
-                    .get(&tool_key(key))
-                    .is_some_and(|tool| !tool.admitted),
-                _ => false,
-            };
-            if starts_tool_work && !tool_work_available(&live) {
-                action = Action::Idle;
-            }
             if matches!(action, Action::Terminate(Terminal::Completed))
                 && !reconcile::budget_exhausted(&view)
                 && !model_level.as_ref().is_some_and(|(_, _, level)| {
@@ -1466,13 +1457,15 @@ impl Engine {
                                 && !retiring
                                 && !fenced
                                 && tool_work_available(&live)
-                                && let Action::Decide(following) = reconcile::next(
-                                    &view,
-                                    &live,
-                                    now,
-                                    model_level.as_ref().map(|(_, _, level)| level),
-                                    complete_at_budget,
-                                )
+                                && let Action::Decide(following) =
+                                    reconcile::next_with_tool_capacity(
+                                        &view,
+                                        &live,
+                                        now,
+                                        model_level.as_ref().map(|(_, _, level)| level),
+                                        complete_at_budget,
+                                        tool_work_available(&live),
+                                    )
                                 && following.attempt == attempt
                             {
                                 next_key = Some(following);
@@ -3202,6 +3195,81 @@ impl Engine {
 mod tests {
     use super::*;
 
+    fn saturated_view() -> (RunView, ToolKey) {
+        let blob = ContentBlob::new(Vec::new());
+        let reference = blob.reference().clone();
+        let uuid = uuid::Uuid::new_v4();
+        let spec: RunSpec = serde_json::from_value(serde_json::json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": "tool-window",
+            "owner": { "deployment": uuid, "namespace": [uuid] },
+            "turnId": "tool-window",
+            "origin": { "kind": "local" },
+            "trigger": { "kind": "message", "message_id": "tool-window" },
+            "workspace": "/",
+            "permissionBasis": {
+                "boundaryRevision": 0,
+                "binding": { "id": uuid, "permissionEpoch": 0 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "model",
+                "binding": { "connection_id": "c", "connection_slug": "c", "model": "m" },
+                "descriptor": reference
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "systemPrompt": reference,
+            "toolSelection": reference,
+            "input": reference,
+            "budget": { "retries": 0 }
+        }))
+        .expect("run spec");
+        let mut view = RunView::admitted(RunId::new(), spec).expect("run view");
+        let attempt = ModelAttemptId::new();
+        for index in 0..24 {
+            let key = ToolKey {
+                attempt,
+                call: format!("call-{index}"),
+            };
+            view.tools.insert(
+                tool_key(&key),
+                Tool {
+                    key: key.clone(),
+                    call: maka_agent_facts::model::ModelToolCall {
+                        id: key.call.clone(),
+                        name: "Shell".into(),
+                        input: maka_agent_facts::model::ToolInput::Json(serde_json::json!({})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                    decision: None,
+                    approval_refusal: None,
+                    original: None,
+                    receipt: None,
+                    provider_result: None,
+                    local_returned: None,
+                    host_returned: None,
+                    prohibited_before_host: None,
+                    admitted: false,
+                    accepted: None,
+                },
+            );
+        }
+        let key = view
+            .tools
+            .values()
+            .next()
+            .expect("pending tool")
+            .key
+            .clone();
+        (view, key)
+    }
+
     #[test]
     fn tool_work_window_counts_decisions_and_dispatches() {
         let mut live = Live::default();
@@ -3221,6 +3289,51 @@ mod tests {
         live.work.remove(&key);
         live.work.insert(WorkKey::Prepare);
         assert!(tool_work_available(&live));
+    }
+
+    #[test]
+    fn twenty_four_pending_tools_progress_through_a_full_window() {
+        let (view, expected) = saturated_view();
+        let mut live = Live::default();
+        let mut keys = Vec::new();
+        for index in 0..MAX_CONCURRENT_TOOL_WORK {
+            let key = ToolKey {
+                attempt: ModelAttemptId::new(),
+                call: index.to_string(),
+            };
+            live.work.insert(WorkKey::Dispatch(key.clone()));
+            keys.push(WorkKey::Dispatch(key));
+        }
+        assert!(!tool_work_available(&live));
+        assert!(!matches!(
+            reconcile::next_with_tool_capacity(&view, &live, UnixMillis(2_000), None, false, false),
+            Action::Observe(_) | Action::Lookup(_) | Action::Decide(_)
+        ));
+
+        live.work.remove(&keys[0]);
+        assert!(matches!(
+            reconcile::next_with_tool_capacity(&view, &live, UnixMillis(2_000), None, false, true),
+            Action::Decide(key) if key == expected
+        ));
+    }
+
+    #[test]
+    fn cancellation_at_full_tool_window_does_not_start_more_tool_work() {
+        let (mut view, _) = saturated_view();
+        view.stopped = true;
+        let mut live = Live::default();
+        for index in 0..MAX_CONCURRENT_TOOL_WORK {
+            live.work.insert(WorkKey::Dispatch(ToolKey {
+                attempt: ModelAttemptId::new(),
+                call: index.to_string(),
+            }));
+        }
+        let action =
+            reconcile::next_with_tool_capacity(&view, &live, UnixMillis(2_000), None, false, false);
+        assert!(!matches!(
+            action,
+            Action::Observe(_) | Action::Lookup(_) | Action::Decide(_)
+        ));
     }
 }
 

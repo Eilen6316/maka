@@ -332,7 +332,7 @@ impl Engine {
             let recovery = if view.cancelled_by_risk {
                 None
             } else {
-                reconcile::recovery_action(&view, &Live::default())
+                reconcile::recovery_action(&view, &Live::default(), true)
             };
             let probe_original = match recovery {
                 Some(Action::Accept(key, outcome)) => {

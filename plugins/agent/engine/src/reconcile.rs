@@ -326,10 +326,15 @@ fn recovered_cell(view: &RunView, tool: &maka_agent_state::fold::Tool) -> Option
         .then_some(cell.id)
 }
 
-pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
+pub(crate) fn recovery_action(
+    view: &RunView,
+    live: &Live,
+    can_start_tool_work: bool,
+) -> Option<Action> {
     let observe_tool = |tool: &ToolKey| {
         let key = maka_agent_state::fold::tool_key(tool);
-        if !live.observed.contains(tool)
+        if can_start_tool_work
+            && !live.observed.contains(tool)
             && view.tools.get(&key).is_some_and(|t| t.original.is_some())
         {
             Some(Action::Observe(tool.clone()))
@@ -351,7 +356,8 @@ pub(crate) fn recovery_action(view: &RunView, live: &Live) -> Option<Action> {
                     && !live.cells_observed.contains(&cell.id))
                 .then_some(Action::ObserveCell(cell.id))
             } else {
-                (!live.looked_up.contains(tool)).then(|| Action::Lookup(tool.clone()))
+                (can_start_tool_work && !live.looked_up.contains(tool))
+                    .then(|| Action::Lookup(tool.clone()))
             }
         }
         // A later observation may confirm that the call ended after all.
@@ -871,7 +877,25 @@ pub(crate) fn next(
     model: Option<&ModelLevel>,
     complete_at_budget: bool,
 ) -> Action {
-    let action = next_action(view, live, now, model, complete_at_budget);
+    next_with_tool_capacity(view, live, now, model, complete_at_budget, true)
+}
+
+pub(crate) fn next_with_tool_capacity(
+    view: &RunView,
+    live: &Live,
+    now: UnixMillis,
+    model: Option<&ModelLevel>,
+    complete_at_budget: bool,
+    can_start_tool_work: bool,
+) -> Action {
+    let action = next_action(
+        view,
+        live,
+        now,
+        model,
+        complete_at_budget,
+        can_start_tool_work,
+    );
     let handing_off = matches!(action, Action::Compact(_) | Action::AdoptCandidate(_))
         && model.is_some_and(|m| m.handoff.is_some());
     if !(handing_off || matches!(action, Action::Terminate(Terminal::Completed))) {
@@ -914,7 +938,7 @@ pub(crate) fn next(
                 })
             )
     }) {
-        if !live.observed.contains(&tool.key) && !live.tool_busy(&tool.key) {
+        if can_start_tool_work && !live.observed.contains(&tool.key) && !live.tool_busy(&tool.key) {
             return Action::Observe(tool.key.clone());
         }
         return wait(
@@ -1008,6 +1032,7 @@ fn next_action(
     now: UnixMillis,
     model: Option<&ModelLevel>,
     complete_at_budget: bool,
+    can_start_tool_work: bool,
 ) -> Action {
     if view.terminal.is_some() || matches!(view.spec.backend, BackendSpec::Historical {}) {
         return Action::Idle;
@@ -1152,6 +1177,7 @@ fn next_action(
             if tool.original.is_some()
                 && !known(&tool.receipt)
                 && !live.observed.contains(&tool.key)
+                && can_start_tool_work
             {
                 return Action::Observe(tool.key.clone());
             }
@@ -1162,6 +1188,7 @@ fn next_action(
                 && tool.local_returned.as_ref().is_none_or(|r| {
                     r.settlement == maka_agent_facts::tool_call::ToolSettlement::Unknown
                 })
+                && can_start_tool_work
             {
                 return Action::Lookup(tool.key.clone());
             }
@@ -1364,7 +1391,10 @@ fn next_action(
                     })
                 )
             {
-                return Action::Observe(tool.key.clone());
+                if can_start_tool_work {
+                    return Action::Observe(tool.key.clone());
+                }
+                continue;
             }
             return Action::Block(reason);
         }
@@ -1376,7 +1406,10 @@ fn next_action(
         }
         if tool.admitted {
             if !live.looked_up.contains(&tool.key) {
-                return Action::Lookup(tool.key.clone());
+                if can_start_tool_work {
+                    return Action::Lookup(tool.key.clone());
+                }
+                continue;
             }
             if tool.local_returned.as_ref().is_some_and(|r| {
                 r.settlement == maka_agent_facts::tool_call::ToolSettlement::Unknown
@@ -1466,7 +1499,12 @@ fn next_action(
             }
         }
         match &tool.decision {
-            None => return Action::Decide(tool.key.clone()),
+            None => {
+                if can_start_tool_work {
+                    return Action::Decide(tool.key.clone());
+                }
+                continue;
+            }
             Some(ToolDecision::Approved {
                 resources,
                 approval,
@@ -1501,7 +1539,10 @@ fn next_action(
                         _ => {}
                     }
                 }
-                return Action::Lookup(tool.key.clone());
+                if can_start_tool_work {
+                    return Action::Lookup(tool.key.clone());
+                }
+                continue;
             }
             Some(ToolDecision::Rejected { .. }) => unreachable!(),
         }
