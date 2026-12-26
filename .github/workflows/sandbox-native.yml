@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     defaults:
@@ -70,7 +70,15 @@ jobs:
         run: cargo test --locked -p maka-sandbox --lib --test invariants --no-fail-fast
       - name: Native integration tests
         if: success() || failure()
-        run: cargo test --locked -p maka-sandbox --test integration -- --test-threads=1
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Match scripts/ci/setup.mjs for Bubblewrap on Ubuntu's hosted VM.
+            key=kernel.apparmor_restrict_unprivileged_userns
+            previous=$(sysctl -n "$key")
+            trap 'sudo sysctl -w "$key=$previous"' EXIT
+            sudo sysctl -w "$key=0"
+          fi
+          cargo test --locked -p maka-sandbox --test integration -- --test-threads=1
       - name: Clippy
         if: (success() || failure()) && runner.os == 'Linux'
         run: cargo clippy --locked -p maka-sandbox --all-targets -- -D warnings
