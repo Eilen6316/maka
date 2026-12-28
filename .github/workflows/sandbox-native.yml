@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.target || '974aed303aa66be84d9875406929c8e9fc97524a' }}
+          ref: ${{ inputs.target || '93e6767972f631b6d9d55886edf615dc21fd80fa' }}
           persist-credentials: false
       - name: Record tested revision
         run: git rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
